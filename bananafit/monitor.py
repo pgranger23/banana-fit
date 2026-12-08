@@ -18,7 +18,11 @@ chunk the monitor writes into its directory:
   parameter, the derived quantities with their Monte Carlo errors, and one row per chunk
   (acceptance, divergences, tree depth, convergence so far);
 - ``trace.json``: thinned traces of the watched parameters and of the log density;
-- ``meta.json``: the run's settings and its status (running, finished, stopped).
+- ``density.json``: the histogram of every parameter (all chains and each chain), its quantiles,
+  and the 68/95/99.7 % regions of chosen pairs of parameters;
+- ``meta.json``: the run's settings and its status (warmup, running, finished, stopped).
+
+A run replaces the previous run in the same folder as soon as its warmup starts.
 
 Watch it with ``python -m bananafit.monitor runs/fit1``, which serves a page that refreshes
 itself (``--text`` prints the summary instead). For a run on a cluster node, open an ssh tunnel
@@ -39,7 +43,11 @@ import numpy as np
 
 __all__ = ["RunMonitor", "octant_fraction", "text_summary", "snapshot", "make_server", "serve", "main"]
 
-_FILES = ("meta.json", "summary.json", "trace.json")
+_FILES = ("meta.json", "summary.json", "trace.json", "density.json")
+_BINS, _GRID2 = 40, 50           # most bins for one parameter; grid of a pair's density
+_MAX_DIVERGENT = 500             # divergent draws kept for the pair plots (the latest ones)
+_MAX_CHAIN_HIST = 250_000        # above n_chains * n_free * bins, per-chain histograms only for
+                                 # the watched and paired parameters
 
 
 def _now():
@@ -108,7 +116,10 @@ class RunMonitor:
         optional; with it, means, widths and traces are in physical units (``constrain``), and
         circular parameters get the circular R-hat/ESS of :mod:`bananafit.diagnostics`.
     watch:
-        free-parameter names whose traces are kept for the viewer (default: the first six).
+        free-parameter names whose traces and densities the viewer shows (default: the first six).
+    pairs:
+        pairs of free-parameter names whose joint density the viewer shows (default: every pair
+        among the first three watched parameters; ``[]`` for none).
     derived:
         ``{label: f}`` with ``f(z) -> scalar`` (jax-traceable), summarised as a running mean with
         its Monte Carlo error, e.g. :func:`octant_fraction`.
@@ -119,7 +130,8 @@ class RunMonitor:
     """
 
     def __init__(self, directory, every: int = 1000, *, names=None, parameter_set=None,
-                 watch=None, derived=None, max_trace_points: int = 1000, save_draws: bool = True):
+                 watch=None, pairs=None, derived=None, max_trace_points: int = 1000,
+                 save_draws: bool = True):
         self.directory = os.fspath(directory)
         self.every = int(every)
         if self.every < 1:
@@ -127,11 +139,36 @@ class RunMonitor:
         self.parameter_set = parameter_set
         self._names_arg = list(names) if names is not None else None
         self._watch_arg = list(watch) if watch is not None else None
+        self._pairs_arg = [tuple(q) for q in pairs] if pairs is not None else None
         self.derived = dict(derived or {})
         self.max_trace_points = int(max_trace_points)
         self.save_draws = bool(save_draws)
 
     # -------------------------------------------------------------- called by run_mcmc
+    def begin(self, *, algorithm, n_chains, n_samples, n_warmup=None):
+        """Called before the warmup: clears the previous run in ``directory`` and marks
+        the folder as warming up, so a page open on it stops showing the old run."""
+        self._clear()
+        self._t_begin = time.time()
+        self.meta = dict(name=os.path.basename(os.path.abspath(self.directory)),
+                         bananafit=_version(), algorithm=algorithm, n_chains=int(n_chains),
+                         n_samples=int(n_samples),
+                         n_warmup=None if n_warmup is None else int(n_warmup),
+                         warmup_started=_now(), status="warmup")
+        _write_json(os.path.join(self.directory, "meta.json"), self.meta)
+
+    def _clear(self):
+        os.makedirs(self.directory, exist_ok=True)
+        if self.save_draws:
+            os.makedirs(os.path.join(self.directory, "chunks"), exist_ok=True)
+            for f in os.listdir(os.path.join(self.directory, "chunks")):
+                if f.startswith("chunk_") and f.endswith(".npz"):
+                    os.remove(os.path.join(self.directory, "chunks", f))
+        for f in _FILES:
+            p = os.path.join(self.directory, f)
+            if os.path.exists(p):
+                os.remove(p)
+
     def start(self, *, algorithm, n_chains, n_samples, thinning, n_free, tuned=None):
         import jax
 
@@ -148,8 +185,17 @@ class RunMonitor:
         unknown = [w for w in watch if w not in names]
         if unknown:
             raise ValueError(f"watch names not among the free parameters: {unknown}")
-        self.names, self.watch = names, watch
+        if self._pairs_arg is None:
+            top = watch[:3]
+            pairs = [(a, b) for i, a in enumerate(top) for b in top[i + 1:]]
+        else:
+            pairs = self._pairs_arg
+            bad = [q for q in pairs if len(q) != 2 or q[0] == q[1] or any(n not in names for n in q)]
+            if bad:
+                raise ValueError(f"pairs must be two different free-parameter names, got {bad}")
+        self.names, self.watch, self.pairs = names, watch, [tuple(q) for q in pairs]
         self._watch_idx = [names.index(w) for w in watch]
+        self._pair_idx = [(names.index(a), names.index(b)) for a, b in self.pairs]
         from bananafit.diagnostics import _resolve_circular_names
 
         circular = set(_resolve_circular_names(ps, None))
@@ -169,37 +215,35 @@ class RunMonitor:
             return x
 
         self._to_phys = wrapped
+        if ps is not None:
+            self._priors, prior_sd, bounds = _prior_table(ps, names)
+        else:
+            self._priors, prior_sd, bounds = [None] * n_free, [None] * n_free, [[None, None]] * n_free
         self._derived_fns = {k: jax.jit(jax.vmap(f)) for k, f in self.derived.items()}
         self.algorithm, self.n_chains, self.n_samples, self.thinning = algorithm, n_chains, n_samples, thinning
         self._pos, self._lp, self._phys, self._der = [], [], [], {k: [] for k in self.derived}
         self._history, self._done, self._chunk = [], 0, 0
         self._divergent_total = 0
-        os.makedirs(self.directory, exist_ok=True)
-        if self.save_draws:
-            os.makedirs(os.path.join(self.directory, "chunks"), exist_ok=True)
-            for f in os.listdir(os.path.join(self.directory, "chunks")):
-                if f.startswith("chunk_") and f.endswith(".npz"):
-                    os.remove(os.path.join(self.directory, "chunks", f))
-        for f in _FILES:
-            p = os.path.join(self.directory, f)
-            if os.path.exists(p):
-                os.remove(p)
+        self._div = []
+        t_begin, warm = self.__dict__.pop("_t_begin", None), {}
+        if t_begin is None:   # begin() not called: clear the previous run here
+            self._clear()
+        else:   # keep meta.json in place, so the page never sees the folder empty
+            warm = dict(n_warmup=self.meta.get("n_warmup"), warmup_started=self.meta["warmup_started"],
+                        warmup_s=time.time() - t_begin)
         tuned_meta = {}
         for k, v in (tuned or {}).items():
             a = np.asarray(v)
             if k == "step_size" or a.size <= 64:
                 tuned_meta[k] = a
-        try:
-            from bananafit import __version__ as version
-        except Exception:  # pragma: no cover
-            version = None
         self._t0 = time.time()
         self.meta = dict(name=os.path.basename(os.path.abspath(self.directory)),
-                         bananafit=version, algorithm=algorithm, n_chains=int(n_chains),
+                         bananafit=_version(), algorithm=algorithm, n_chains=int(n_chains),
                          n_samples=int(n_samples), thinning=int(thinning), every=self.every,
                          n_free=int(n_free), names=names, watch=watch,
+                         pairs=[list(q) for q in self.pairs], bounds=bounds, prior_sd=prior_sd,
                          derived=list(self.derived), physical=ps is not None,
-                         tuned=_clean(tuned_meta), started=_now(), status="running")
+                         tuned=_clean(tuned_meta), **warm, started=_now(), status="running")
         _write_json(os.path.join(self.directory, "meta.json"), self.meta)
 
     def update(self, positions, log_prob, infos):
@@ -207,6 +251,8 @@ class RunMonitor:
         log_prob = np.asarray(log_prob)
         infos = {k: np.asarray(v) for k, v in infos.items()}
         nc, m, nf = positions.shape
+        if "is_divergent" in infos:
+            self._div.append(np.asarray(infos["is_divergent"], dtype=bool).reshape(nc, m))
         flat = positions.reshape(-1, nf)
         self._pos.append(positions)
         self._lp.append(log_prob)
@@ -278,7 +324,9 @@ class RunMonitor:
                    elapsed_s=elapsed, max_rhat=max(rhats) if rhats else None,
                    min_ess=min(esss) if esss else None)
         if "acceptance_rate" in infos:
-            row["acceptance"] = float(infos["acceptance_rate"].mean())
+            acc = np.asarray(infos["acceptance_rate"], dtype=float)
+            row["acceptance"] = float(acc.mean())
+            row["acceptance_min"] = float(acc.reshape(acc.shape[0], -1).mean(axis=1).min())  # lowest chain
         if "is_divergent" in infos:
             nd = int(np.sum(infos["is_divergent"]))
             row["divergent"] = nd
@@ -297,7 +345,6 @@ class RunMonitor:
                        steps_done=self._done * self.thinning, elapsed_s=elapsed,
                        rate_draws_per_s=rate, eta_s=eta, divergent_total=self._divergent_total,
                        params=params, derived=derived, history=self._history)
-        _write_json(os.path.join(self.directory, "summary.json"), _clean(summary))
 
         stride = max(1, math.ceil(n / self.max_trace_points))
         idx = np.arange(0, n, stride)
@@ -311,6 +358,181 @@ class RunMonitor:
         trace = dict(x=((idx + 1) * self.thinning).tolist(), series=series, log_density=lp[:, idx],
                      circular=[w for w, j in zip(self.watch, self._watch_idx) if j in self._circ])
         _write_json(os.path.join(self.directory, "trace.json"), _clean(trace))
+
+        nc, nf = phys.shape[0], phys.shape[2]
+        if nc * nf * _BINS <= _MAX_CHAIN_HIST:
+            per_chain = range(nf)
+        else:
+            per_chain = set(self._watch_idx) | {j for q in self._pair_idx for j in q}
+        dens = _densities(phys, self.names, circular=self._circ,
+                          centres={j: params[j]["mean"] for j in self._circ}, per_chain=per_chain,
+                          pairs=self._pair_idx, priors=self._priors, ess=[p["ess"] for p in params],
+                          divergent=np.concatenate(self._div, axis=1) if self._div else None)
+        dens["updated_unix"] = summary["updated_unix"]
+        _write_json(os.path.join(self.directory, "density.json"), _clean(dens))
+        # last: the viewer reloads the other files when it sees a new summary
+        _write_json(os.path.join(self.directory, "summary.json"), _clean(summary))
+
+
+def _prior_table(parameter_set, names):
+    """For each free parameter: its marginal prior (``{"kind": "gaussian", "mu", "sigma", "lo",
+    "hi"}`` or ``{"kind": "vonmises", "mu", "kappa"}``; a parameter in an ``MVGaussianBlock`` gets
+    the Gaussian marginal of the block; ``None`` for a flat or any other prior), the prior's
+    standard deviation within the bounds (the circular spread for a von Mises, as for the
+    posterior), and its bounds (``None`` where open; both ``None`` for a circular parameter)."""
+    from scipy.special import i0e, i1e
+
+    from bananafit.parameters import Gaussian, VonMises
+
+    def finite(v):
+        return float(v) if v is not None and math.isfinite(float(v)) else None
+
+    specs = {s.name: s for s in parameter_set.specs}
+    block = {}
+    for b in parameter_set.blocks:
+        mean, cov = np.asarray(b.mean, dtype=float), np.asarray(b.cov, dtype=float)
+        for i, n in enumerate(b.names):
+            block[n] = dict(kind="gaussian", mu=float(mean[i]), sigma=float(np.sqrt(cov[i, i])))
+    priors, sds, bounds = [], [], []
+    for n in names:
+        s = specs[n]
+        lo, hi = (None, None) if s.circular else (finite(s.bounds[0]), finite(s.bounds[1]))
+        bounds.append([lo, hi])
+        sd = None
+        if n in block:
+            d = dict(block[n])
+        elif isinstance(s.prior, Gaussian):
+            d = dict(kind="gaussian", mu=float(s.prior.mu), sigma=float(s.prior.sigma))
+        elif isinstance(s.prior, VonMises):
+            d = dict(kind="vonmises", mu=float(s.prior.mu), kappa=float(s.prior.kappa))
+        else:
+            d = None
+        if d is not None and d["kind"] == "gaussian":
+            d["lo"], d["hi"] = lo, hi
+            mu, sg = d["mu"], d["sigma"]
+            a = mu - 8 * sg if lo is None else max(lo, mu - 8 * sg)
+            b = mu + 8 * sg if hi is None else min(hi, mu + 8 * sg)
+            if b > a:  # spread of the Gaussian truncated to the bounds
+                x = np.linspace(a, b, 4001)
+                w = np.exp(-0.5 * ((x - mu) / sg) ** 2)
+                m = np.sum(w * x) / np.sum(w)
+                sd = float(np.sqrt(np.sum(w * (x - m) ** 2) / np.sum(w)))
+        elif d is not None:
+            r = float(i1e(d["kappa"]) / i0e(d["kappa"])) if d["kappa"] > 0 else 0.0
+            sd = math.sqrt(-2 * math.log(r)) if r > 0 else None
+        priors.append(d)
+        sds.append(sd)
+    return priors, sds, bounds
+
+
+def _prior_counts(d, lo, hi, bins, n_total):
+    """Expected counts in each of ``bins`` bins on [lo, hi] for ``n_total`` draws from the prior
+    ``d`` (a :func:`_prior_table` entry); for a von Mises, [lo, hi] is a 2*pi window."""
+    from scipy.special import i0e, ndtr
+
+    w = (hi - lo) / bins
+    x = lo + (np.arange(bins)[:, None] + (np.arange(8)[None, :] + 0.5) / 8) * w  # 8 points per bin
+    if d["kind"] == "gaussian":
+        mu, sg = d["mu"], d["sigma"]
+        pdf = np.exp(-0.5 * ((x - mu) / sg) ** 2) / (sg * math.sqrt(2 * math.pi))
+        mass = (1.0 if d["hi"] is None else ndtr((d["hi"] - mu) / sg)) - \
+               (0.0 if d["lo"] is None else ndtr((d["lo"] - mu) / sg))
+        pdf = pdf / max(float(mass), 1e-300)
+        if d["lo"] is not None:
+            pdf[x < d["lo"]] = 0.0
+        if d["hi"] is not None:
+            pdf[x > d["hi"]] = 0.0
+    else:
+        k = d["kappa"]
+        pdf = np.exp(k * (np.cos(x - d["mu"]) - 1)) / (2 * math.pi * float(i0e(k)))
+    return n_total * pdf.mean(axis=1) * w
+
+
+def _levels(h, fractions=(0.997, 0.95, 0.68)):
+    """Label each bin of a density histogram with the smallest highest-density region holding it:
+    3 for the region with 68 % of the total, 2 for 95 %, 1 for 99.7 %, 0 outside."""
+    flat = np.asarray(h, dtype=float).ravel()
+    lev = np.zeros(flat.size, dtype=np.int8)
+    total = flat.sum()
+    if total > 0:
+        order = np.argsort(flat, kind="stable")[::-1]
+        cum = np.cumsum(flat[order]) / total
+        for k, f in enumerate(fractions, start=1):
+            lev[order[:np.searchsorted(cum, f) + 1]] = k
+    return lev.reshape(np.shape(h))
+
+
+def _densities(x, names, *, circular=(), centres=None, per_chain=None, pairs=(), priors=None,
+               divergent=None, ess=None, bins=_BINS, grid=_GRID2):
+    """The viewer's density panels, from ``x``: physical draws, (n_chains, n_draws, n_params).
+
+    For every parameter: its histogram on [min, max] of the draws (on the 2*pi window centred on
+    ``centres[j]`` for a circular one), with 2 * ESS**(1/3) bins (Rice's rule with the effective
+    sample size ``ess[j]``, or the number of draws without it), between 12 and ``bins``; per
+    chain for the indices in ``per_chain`` (default: all), smoothed with a Gaussian of Scott's
+    width for one chain's share of the ESS, kept between half a bin and one bin so that chains
+    that disagree still show it; its 2.5, 16, 50, 84 and 97.5 % quantiles; and,
+    where ``priors[j]`` is set, the counts its prior alone would give. For each pair ``(i, j)``
+    of indices: a ``grid`` x ``grid`` histogram smoothed with Scott's width for the smaller ESS
+    of the two (a kernel density estimate), which cells lie in its 68, 95 and 99.7 %
+    highest-density regions (:func:`_levels`), the correlation, and, with ``divergent`` (an
+    (n_chains, n_draws) bool array), the latest divergent draws."""
+    from scipy.ndimage import gaussian_filter, gaussian_filter1d
+
+    nc, n, nf = x.shape
+    x = np.array(x, dtype=float)
+    circular, centres = set(circular), dict(centres or {})
+    per_chain = set(range(nf)) if per_chain is None else set(per_chain)
+    neff = np.full(nf, float(nc * n))
+    for j, e in enumerate(ess if ess is not None else []):
+        if e is not None and math.isfinite(e) and e > 0:
+            neff[j] = min(float(e), nc * n)
+    lo, hi = np.empty(nf), np.empty(nf)
+    params = []
+    for j in range(nf):
+        v = x[..., j]
+        if j in circular:
+            c = float(centres.get(j, 0.0))
+            v = x[..., j] = c + np.pi - np.mod(np.pi - (v - c), 2 * np.pi)
+            lo[j], hi[j] = c - np.pi, c + np.pi
+        else:
+            lo[j], hi[j] = v.min(), v.max()
+            if not hi[j] > lo[j]:  # constant so far: a small range around the value
+                pad = max(abs(lo[j]), 1.0) * 1e-3
+                lo[j], hi[j] = lo[j] - pad, hi[j] + pad
+        nb = int(np.clip(round(2 * neff[j] ** (1 / 3)), 12, bins))
+        k = np.clip(((v - lo[j]) * (nb / (hi[j] - lo[j]))).astype(np.int64), 0, nb - 1)
+        counts = np.bincount((k + (np.arange(nc) * nb)[:, None]).ravel(), minlength=nc * nb).reshape(nc, nb)
+        e = dict(name=names[j], lo=lo[j], hi=hi[j], n=counts.sum(axis=0),
+                 q=np.quantile(v, (0.025, 0.16, 0.5, 0.84, 0.975)))
+        if j in per_chain:
+            width = v.std() * (neff[j] / nc) ** (-1 / 5) / ((hi[j] - lo[j]) / nb)   # Scott's rule, in bins
+            e["chains"] = gaussian_filter1d(counts.astype(float), float(np.clip(width, 0.5, 1.0)), axis=1,
+                                            mode="wrap" if j in circular else "reflect", truncate=3.0)
+        if priors is not None and priors[j] is not None:
+            e["prior"] = _prior_counts(priors[j], lo[j], hi[j], nb, nc * n)
+        params.append(e)
+    ci = ti = None
+    if divergent is not None:
+        ci, ti = np.nonzero(divergent)
+        keep = np.argsort(ti, kind="stable")[-_MAX_DIVERGENT:]
+        ci, ti = ci[keep], ti[keep]
+    out = []
+    for a, b in pairs:
+        xa, xb = x[..., a].ravel(), x[..., b].ravel()
+        h, _, _ = np.histogram2d(xa, xb, bins=grid, range=[[lo[a], hi[a]], [lo[b], hi[b]]])
+        m = min(neff[a], neff[b]) ** (-1 / 6)   # Scott's rule in 2D, widths in grid cells
+        width = [float(np.clip(xa.std() * m / ((hi[a] - lo[a]) / grid), 0.7, 8.0)),
+                 float(np.clip(xb.std() * m / ((hi[b] - lo[b]) / grid), 0.7, 8.0))]
+        mode = ["wrap" if a in circular else "reflect", "wrap" if b in circular else "reflect"]
+        lev = _levels(gaussian_filter(h, width, mode=mode, truncate=3.0))
+        e = dict(x=names[a], y=names[b], bins=grid,
+                 levels="".join(map(str, lev.T.ravel())),  # row by row from the lowest y, x increasing
+                 corr=float(np.corrcoef(xa, xb)[0, 1]) if xa.std() > 0 and xb.std() > 0 else None)
+        if ci is not None:
+            e["divergent"] = np.stack([x[ci, ti, a], x[ci, ti, b]], axis=1)
+        out.append(e)
+    return dict(bins=bins, draws=n, params=params, pairs=out)
 
 
 def _ess_1d(v):
@@ -352,6 +574,14 @@ def _fmt(x, nd=4):
     return "-" if x is None else f"{x:.{nd}g}"
 
 
+def _version():
+    try:
+        from bananafit import __version__
+        return __version__
+    except Exception:  # pragma: no cover
+        return None
+
+
 def text_summary(directory) -> str:
     """The run's state as plain text (what ``python -m bananafit.monitor DIR --text`` prints)."""
     d = _load(directory)
@@ -359,6 +589,10 @@ def text_summary(directory) -> str:
         return f"{directory}: no run yet (no meta.json)"
     meta, s = d["meta"], d.get("summary")
     lines = [f"{directory}: {meta['algorithm']}, {meta['n_chains']} chains, status {meta['status']}"]
+    if meta["status"] == "warmup":
+        n = f"{meta['n_warmup']} steps, " if meta.get("n_warmup") else ""
+        lines.append(f"  warmup ({n}started {meta['warmup_started']}); the first results come after it")
+        return "\n".join(lines)
     if not s:
         lines.append("  warmup done, waiting for the first chunk")
         return "\n".join(lines)
@@ -379,16 +613,24 @@ def text_summary(directory) -> str:
     for dq in s["derived"]:
         lines.append(f"  {dq['name']}: {_fmt(dq['mean'])} ± {_fmt(dq['mcse'], 2)} (ESS {_fmt(dq['ess'], 3)})")
     params = s["params"]
+    dens = {e["name"]: e for e in (d.get("density") or {}).get("params", [])}
     watch = set(meta.get("watch", []))
     rows = [p for p in params if p["name"] in watch]
     worst = sorted((p for p in params if p["ess"] is not None), key=lambda p: p["ess"])[:3]
     rows += [p for p in worst if p not in rows]
     w = max([len(p["name"]) for p in rows] + [9])
-    lines.append(f"  {'parameter':<{w}}  {'mean':>11}  {'sd':>10}  {'R-hat':>6}  {'ESS':>7}")
+    lines.append(f"  {'parameter':<{w}}  {'mean':>11}  {'sd':>10}  {'R-hat':>6}  {'ESS':>7}  "
+                 f"{'central 68 %':>23}")
     for p in rows:
         flag = "  (lowest ESS)" if p in worst and p["name"] not in watch else ""
+        q = dens.get(p["name"], {}).get("q")
+        iv = f"[{_fmt(q[1], 5)}, {_fmt(q[3], 5)}]" if q else "-"
         lines.append(f"  {p['name']:<{w}}  {_fmt(p['mean'], 5):>11}  {_fmt(p['sd'], 3):>10}  "
-                     f"{_fmt(p['rhat'], 4):>6}  {_fmt(p['ess'], 4):>7}{flag}")
+                     f"{_fmt(p['rhat'], 4):>6}  {_fmt(p['ess'], 4):>7}  {iv:>23}{flag}")
+    corr = [f"{q['x']} vs {q['y']} {q['corr']:+.2f}" for q in (d.get("density") or {}).get("pairs", [])
+            if q.get("corr") is not None]
+    if corr:
+        lines.append("  correlation: " + ", ".join(corr))
     return "\n".join(lines)
 
 
@@ -415,7 +657,8 @@ def snapshot(directory, out, theme: str | None = None) -> str:
 
 def make_server(directory, host: str = "127.0.0.1", port: int = 8765):
     """An HTTP server for the live page of ``directory`` (not started). Only the page and the
-    three summary files are served; everything else is a 404."""
+    summary files (``meta``, ``summary``, ``trace`` and ``density.json``) are served; everything
+    else is a 404."""
     import http.server
     import socketserver
 

@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 import bananafit  # noqa: F401  (x64)
-from bananafit.monitor import RunMonitor, make_server, text_summary
+from bananafit.monitor import RunMonitor, make_server, snapshot, text_summary
 from bananafit.sampling import run_mcmc
 
 D = 4
@@ -80,8 +80,19 @@ def test_monitor_files_summary_and_text(tmp_path):
     assert dq["name"] == "P(a > 0.4)" and abs(dq["mean"] - 0.5) < 0.15 and dq["mcse"] > 0
     assert set(trace["series"]) == {"a", "c"}
     assert len(trace["x"]) <= 40 and len(trace["series"]["a"]) == 4 and len(trace["log_density"][0]) == len(trace["x"])
+    dens = json.load(open(d / "density.json"))
+    assert meta["pairs"] == [["a", "c"]] and [e["name"] for e in dens["params"]] == list("abcd")
+    assert all(sum(e["n"]) == 4 * 200 and len(e["chains"]) == 4 for e in dens["params"])
+    ess = {p["name"]: p["ess"] for p in summary["params"]}   # bins from the ESS (Rice's rule), 12 to 40
+    assert all(len(e["n"]) == min(40, max(12, round(2 * min(ess[e["name"]], 800) ** (1 / 3)))) for e in dens["params"])
+    (pair,) = dens["pairs"]
+    assert pair["x"] == "a" and pair["y"] == "c" and len(pair["levels"]) == 50 * 50 and "divergent" in pair
+    assert all(r["acceptance_min"] <= r["acceptance"] for r in summary["history"])
     txt = text_summary(d)
     assert "status finished" in txt and "draws 200/200" in txt and "P(a > 0.4)" in txt
+    assert "central 68 %" in txt and "correlation: a vs c" in txt
+    page = open(snapshot(d, tmp_path / "snap.html")).read()
+    assert '"density":{' in page and '"pairs":[["a","c"]]' in page
 
 
 def test_monitor_physical_units_with_a_parameter_set(tmp_path):
@@ -101,6 +112,49 @@ def test_monitor_physical_units_with_a_parameter_set(tmp_path):
     phys = jax.vmap(ps.constrain)(jnp.asarray(run.positions).reshape(-1, ps.n_free))[:, i]
     np.testing.assert_allclose(th["mean"], float(phys.mean()), rtol=1e-5)
     assert 0 <= summary["derived"][0]["mean"] <= 1
+    meta = json.load(open(tmp_path / "toy" / "meta.json"))
+    dens = {e["name"]: e for e in json.load(open(tmp_path / "toy" / "density.json"))["params"]}
+    i = meta["names"].index("nc_norm")
+    assert meta["prior_sd"][i] == pytest.approx(0.05, rel=1e-3) and meta["bounds"][i] == [0.0, None]
+    assert meta["prior_sd"][meta["names"].index("theta23")] is None and meta["pairs"] == []
+    assert "prior" in dens["nc_norm"] and "prior" not in dens["theta23"]
+
+
+def test_densities_histograms_quantiles_and_regions():
+    from bananafit.monitor import _densities
+
+    rng = np.random.default_rng(3)
+    nc, n = 4, 6000
+    a = rng.normal(1.0, 0.5, size=(nc, n))
+    b = 0.8 * (a - 1.0) / 0.5 + 0.6 * rng.normal(size=(nc, n))                     # corr(a, b) = 0.8
+    c = np.mod(3.0 + 0.3 * rng.normal(size=(nc, n)) + np.pi, 2 * np.pi) - np.pi     # an angle across the seam at pi
+    div = np.zeros((nc, n), dtype=bool)
+    div[2, 20] = div[1, 10] = True
+    prior = dict(kind="gaussian", mu=1.0, sigma=0.5, lo=None, hi=None)
+    d = _densities(np.stack([a, b, c], axis=-1), ["a", "b", "c"], circular=[2], centres={2: 3.0}, per_chain=[0],
+                   pairs=[(0, 1), (0, 2)], priors=[prior, None, None], divergent=div)
+    pa, pb, pc = d["params"]
+    assert d["bins"] == 40 and d["draws"] == n
+    assert pa["n"].sum() == nc * n and pa["chains"].shape == (nc, 40)
+    np.testing.assert_allclose(pa["chains"].sum(axis=1), n)   # smoothing keeps each chain's total
+    assert "chains" not in pb and "prior" not in pb
+    np.testing.assert_allclose(pa["q"], 1.0 + 0.5 * np.array([-1.96, -0.994, 0, 0.994, 1.96]), atol=0.04)
+    # the draws follow the prior, so its expected counts match the histogram
+    assert pa["prior"].sum() == pytest.approx(nc * n, rel=1e-3)
+    assert np.abs(pa["prior"] - pa["n"]).max() < 5 * np.sqrt(pa["n"].max())
+    # circular: a 2*pi window centred on 3.0 keeps the draws on both sides of the seam together
+    assert (pc["lo"], pc["hi"]) == pytest.approx((3.0 - np.pi, 3.0 + np.pi))
+    assert pc["q"][2] == pytest.approx(3.0, abs=0.02)
+    ab, ac = d["pairs"]
+    assert (ab["x"], ab["y"]) == ("a", "b") and ab["corr"] == pytest.approx(0.8, abs=0.02)
+    assert len(ac["levels"]) == 50 * 50 and ac["corr"] == pytest.approx(0.0, abs=0.05)
+    lev = np.array(list(ab["levels"]), dtype=int).reshape(50, 50)                   # [y cell, x cell]
+    ix = np.clip(((a - pa["lo"]) / (pa["hi"] - pa["lo"]) * 50).astype(int), 0, 49)
+    iy = np.clip(((b - pb["lo"]) / (pb["hi"] - pb["lo"]) * 50).astype(int), 0, 49)
+    region = lev[iy, ix]   # the smallest region holding each draw
+    assert abs((region == 3).mean() - 0.68) < 0.04 and abs((region >= 2).mean() - 0.95) < 0.015
+    assert (region >= 1).mean() > 0.99
+    np.testing.assert_allclose(ab["divergent"], [[a[1, 10], b[1, 10]], [a[2, 20], b[2, 20]]])
 
 
 def test_monitor_marks_a_run_that_stops_early(tmp_path):
@@ -119,12 +173,41 @@ def test_monitor_marks_a_run_that_stops_early(tmp_path):
     assert "stopped" in text_summary(tmp_path / "x")
 
 
+@pytest.mark.parametrize("kernel", ["rwm", "nuts"])
+def test_a_new_run_clears_the_previous_one_before_its_warmup(tmp_path, kernel):
+    seen = {}
+
+    class Spy(RunMonitor):   # what a page open on the folder sees during the warmup
+        def begin(self, **run):
+            super().begin(**run)
+            d = tmp_path / "x"
+            seen["files"] = sorted(os.listdir(d)) + sorted(os.listdir(d / "chunks"))
+            seen["meta"] = json.load(open(d / "meta.json"))
+            seen["text"] = text_summary(d)
+
+    kw = dict(n_chains=2, n_warmup=10, n_samples=20, seed=0, **KERNELS[kernel])
+    run_mcmc(logdensity, jnp.zeros(D), monitor=RunMonitor(tmp_path / "x", every=5), **kw)   # the old run
+    assert json.load(open(tmp_path / "x" / "meta.json"))["status"] == "finished"
+    run_mcmc(logdensity, jnp.zeros(D), monitor=Spy(tmp_path / "x", every=10), **kw)
+    assert seen["files"] == ["chunks", "meta.json"]
+    assert seen["meta"]["status"] == "warmup" and seen["meta"]["n_warmup"] == 10
+    assert "warmup (10 steps" in seen["text"]
+    meta = json.load(open(tmp_path / "x" / "meta.json"))
+    assert meta["status"] == "finished" and meta["n_warmup"] == 10 and meta["warmup_s"] >= 0
+    assert meta["warmup_started"] == seen["meta"]["warmup_started"]
+    assert len(os.listdir(tmp_path / "x" / "chunks")) == 2
+
+
 def test_monitor_rejects_bad_settings(tmp_path):
     with pytest.raises(ValueError):
         RunMonitor(tmp_path, every=0)
     with pytest.raises(ValueError, match="watch"):
         run_mcmc(logdensity, jnp.zeros(D), algorithm="rwm", proposal_cov=jnp.asarray(COV), n_chains=2,
                  n_warmup=5, n_samples=5, monitor=RunMonitor(tmp_path, every=2, watch=["nope"]))
+    for bad in ([("a", "a")], [("a", "nope")], [("a",)]):
+        with pytest.raises(ValueError, match="pairs"):
+            run_mcmc(logdensity, jnp.zeros(D), algorithm="rwm", proposal_cov=jnp.asarray(COV), n_chains=2,
+                     n_warmup=5, n_samples=5, monitor=RunMonitor(tmp_path, every=2, names=list("abcd"), pairs=bad))
     with pytest.raises(TypeError):
         run_mcmc(logdensity, jnp.zeros(D), algorithm="rwm", proposal_cov=jnp.asarray(COV), n_chains=2,
                  n_warmup=5, n_samples=5, monitor=object())
@@ -144,6 +227,7 @@ def test_server_serves_the_page_and_only_the_summary_files(tmp_path):
         assert "<title>" in page and 'name="color-scheme"' in page
         assert json.loads(opener.open(base + "summary.json").read())["draws_done"] == 20
         assert json.loads(opener.open(base + "meta.json").read())["status"] == "finished"
+        assert json.loads(opener.open(base + "density.json").read())["draws"] == 20
         for bad in ("secret.txt", "chunks/chunk_00000.npz", "../srv/meta.json"):
             with pytest.raises(urllib.error.HTTPError):
                 opener.open(base + bad)

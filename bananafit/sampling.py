@@ -269,6 +269,12 @@ def _check_monitor(monitor, n_samples):
         raise ValueError("a monitored run needs n_samples >= 1.")
 
 
+def _begin_monitor(monitor, **run):
+    """Tell the monitor the warmup starts (it clears the folder's previous run)."""
+    if monitor is not None and hasattr(monitor, "begin"):   # optional for home-made monitors
+        monitor.begin(**run)
+
+
 # ---------------------------------------------------------------------------
 # gradient-based algorithms: nuts / hmc / mala
 # ---------------------------------------------------------------------------
@@ -613,6 +619,8 @@ def _run_gradient_based(logdensity, chain_init, *, algorithm, n_chains, n_warmup
                 nuts_kwargs["max_num_doublings"] = max_num_doublings
             return blackjax.nuts(logdensity, **nuts_kwargs).step
 
+    _begin_monitor(monitor, algorithm=algorithm, n_chains=n_chains, n_samples=n_samples,
+                   n_warmup=n_warmup)
     if shared_step_size:
         states, tuned = jax.vmap(warmup_one, axis_name="chain")(warm_keys, chain_init)
     else:
@@ -1280,6 +1288,8 @@ def _run_rwm(logdensity, chain_init, *, n_chains, n_warmup, n_samples, key,
         positions, log_prob, infos = _rwm_run_compiled(
             dyn, chain_init, warm_keys, sample_keys, cfg=cfg)
     else:
+        _begin_monitor(monitor, algorithm="rwm", n_chains=n_chains, n_samples=n_samples,
+                       n_warmup=n_warmup)
         states = _rwm_burn_in_compiled(dyn, chain_init, warm_keys, cfg=cfg)
         monitor.start(algorithm="rwm", n_chains=n_chains, n_samples=n_samples, thinning=thinning,
                       n_free=n_free, tuned={"proposal_cov": np.asarray(sigma)})

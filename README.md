@@ -361,10 +361,26 @@ python -m bananafit.monitor runs/fit1 --html snapshot.html   # static copy, open
   - `summary.json`: progress, time left, running means and widths, R-hat and ESS of every
     parameter, the derived quantities with their Monte Carlo errors, and per-chunk sampler
     statistics (acceptance, divergences, leapfrog steps, hop acceptance);
-  - `trace.json`: thinned traces of the watched parameters and of the log density.
-- **What the page shows:** the progress, the derived quantities with ±2 Monte Carlo error
-  bands, R-hat and ESS over time, the sampler statistics, the traces, and a sortable table of
-  every parameter. It is one HTML file with no external resources.
+  - `trace.json`: thinned traces of the watched parameters and of the log density;
+  - `density.json`: the histogram of every parameter (all chains and each chain), its
+    quantiles, and the 68/95/99.7 % regions of chosen pairs of parameters.
+- **What the page shows,** in sections that can be folded away:
+  - the progress, and the derived quantities with ±2 Monte Carlo error bands and the error
+    expected at the end of the run;
+  - the posterior density of each watched parameter: all chains, the central 68 %, the
+    median, each chain, and the prior when it is Gaussian or von Mises. A bound close to the
+    draws is marked;
+  - the 68/95/99.7 % regions of pairs of parameters (`pairs=`; by default every pair among the
+    first three watched ones), with the latest NUTS divergences;
+  - R-hat and ESS over time, with the ESS expected at the end; the sampler statistics
+    (acceptance, also of the lowest chain); the traces;
+  - a sortable table of every parameter, with the shape of its density and, for a Gaussian or
+    von Mises prior, its width relative to the prior's. Clicking a name plots its density.
+
+  It is one HTML file with no external resources. `--text` prints the central 68 % interval of
+  the watched parameters and the correlations of the pairs.
+- **Reusing a folder:** a new run clears the previous run in its folder when its warmup starts.
+  The page then says the warmup is running and for how long.
 - **On a cluster node:** open an ssh tunnel to the port (`ssh -L 8765:localhost:8765 node`), or
   copy the run directory back and point the viewer at the copy.
 
