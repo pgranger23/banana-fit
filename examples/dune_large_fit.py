@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Large-scale DUNE-like validation run (flagship scale-up of
+"""Large-scale DUNE-like validation run (scale-up of
 ``examples/dune_toy_fit.py``): full 4-sample analysis at
 n_events_per_sample=100000 (400k events total), 9 spline + 4 norm
 systematics, float32 spline coefficients.
