@@ -292,3 +292,42 @@ def test_extra_weight_hook_applied_and_receives_full_dict():
 
     np.testing.assert_allclose(np.asarray(mu_extra), 2.0 * np.asarray(mu_plain), rtol=1e-12)
     assert "scale" in seen and "theta23" in seen  # full param dict, not just this sample's
+
+
+# --- matter density as a parameter -------------------------------------------------------------
+
+
+def test_density_param_scales_the_matter_density():
+    import dataclasses
+
+    import jax
+    import jax.numpy as jnp
+
+    from bananafit.oscillation import VacuumOsc
+    from bananafit.parameters import Gaussian
+    from bananafit.toy import make_dune_like_analysis
+
+    samples, ps, truth = make_dune_like_analysis(n_events_per_sample=400, n_spline_systs=1,
+                                                 n_norm_systs=1, seed=0)
+    ps2 = ParameterSet(ps.specs + (ParamSpec("rho_scale", 1.0, Gaussian(1.0, 0.02), (0.0, None)),))
+    with_param = [dataclasses.replace(s, density_param="rho_scale") for s in samples]
+    by_hand = [dataclasses.replace(s, osc=dataclasses.replace(s.osc, density_gcc=s.osc.density_gcc * 1.05))
+               for s in samples]
+    fm_param = build_forward_model(with_param, ps2)
+    i = ps2.names.index("rho_scale")
+
+    def point(rho):
+        return jnp.asarray([truth.get(n, 1.0) for n in ps2.names[:i]] + [rho])
+
+    np.testing.assert_allclose(fm_param.expected(point(1.05))[0],
+                               build_forward_model(by_hand, ps2).expected(point(1.05))[0], rtol=1e-12)
+    np.testing.assert_allclose(fm_param.expected(point(1.0))[0],
+                               build_forward_model(samples, ps2).expected(point(1.0))[0], rtol=1e-12)
+    nue = [k for k, s in enumerate(samples) if "nue" in s.events.name][0]
+    grad = jax.grad(lambda r: fm_param.expected_by_sample(point(r))[samples[nue].events.name][0].sum())(1.0)
+    assert np.isfinite(grad) and grad != 0.0     # matter effects move the appearance rate
+
+    with pytest.raises(ValueError, match="matter-density parameter"):
+        build_forward_model([dataclasses.replace(s, density_param="nope") for s in samples], ps2)
+    with pytest.raises(ValueError, match="density_gcc field"):
+        build_forward_model([dataclasses.replace(samples[0], osc=VacuumOsc(baseline_km=jnp.asarray(1300.0)), density_param="rho_scale")], ps2)

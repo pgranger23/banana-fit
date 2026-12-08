@@ -41,7 +41,7 @@ from .events import EventSample
 from .norms import NormSet
 from .oscillation import OscConfig
 from .parameters import ParameterSet
-from .shifts import EnergyShift, hard_bin_index, soft_bin_weights
+from .shifts import EnergyShift, gauss_bin_sums, hard_bin_index, soft_bin_weights
 from .splines import SplineTable
 
 __all__ = ["SampleModel", "ForwardModel", "build_forward_model"]
@@ -80,10 +80,17 @@ class SampleModel:
     systematics, ``bananafit.shifts``). When present, this sample's bin
     assignment is *not* the fixed ``events.reco_bin`` -- it is recomputed
     every evaluation from the shift-parameter-dependent shifted energy (soft
-    tent-kernel or hard MaCh3-parity binning, per ``energy_shift.mode``).
+    tent-kernel, Gaussian-kernel or hard MaCh3-parity binning, per ``energy_shift.mode``).
     When ``None`` (the default -- every pre-existing ``SampleModel`` in the
     test suite and elsewhere), the fixed-bin fast path is used unchanged and
     bit-identical to before this field existed.
+
+    ``density_param`` optionally names a parameter of the analysis that
+    scales this sample's matter density: the oscillation adapter (which must
+    have a ``density_gcc`` field, e.g. ``ConstantMatterOsc``) is evaluated at
+    ``density_gcc * value``. A Gaussian(1, 0.02) prior on that parameter is
+    the usual 2 % density uncertainty. Samples sharing the name move
+    together. ``None`` (the default) keeps the fixed density.
     """
 
     events: EventSample
@@ -92,6 +99,7 @@ class SampleModel:
     osc: OscConfig
     extra_weight: Callable | None = _static_field(default=None)
     energy_shift: EnergyShift | None = None
+    density_param: str | None = _static_field(default=None)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -112,6 +120,7 @@ class _SampleIndex:
     shift_idx: tuple[int, ...]   # indices into physical, in energy_shift.param_names order (empty if no energy_shift)
     n_bins: int
     bin_offset: int
+    density_idx: int | None = None  # index into physical of the density scale (None: fixed density)
 
 
 def _resolve_names(names: Sequence[str], name_to_idx: dict, *, context: str) -> tuple[int, ...]:
@@ -138,7 +147,10 @@ def _event_weights(
         dm21=osc_vals[4],
         dm31=osc_vals[5],
     )
-    w = events.nominal_weight * sample.osc.weights(osc_params, events)
+    osc = sample.osc
+    if meta.density_idx is not None:
+        osc = dataclasses.replace(osc, density_gcc=osc.density_gcc * physical[meta.density_idx])
+    w = events.nominal_weight * osc.weights(osc_params, events)
 
     if sample.splines is not None:
         x_spl = physical[jnp.asarray(meta.spline_idx, dtype=jnp.int32)]
@@ -179,6 +191,10 @@ def _bin_sample(
         bin_idx = hard_bin_index(e_shifted, edges)
         mu = jax.ops.segment_sum(w, bin_idx, num_segments=n_bins + 1)[:n_bins]
         w2 = jax.ops.segment_sum(ww, bin_idx, num_segments=n_bins + 1)[:n_bins]
+        return mu.astype(jnp.float64), w2.astype(jnp.float64)
+
+    if shift.mode == "gauss":
+        mu, w2 = gauss_bin_sums(jnp.stack([w, ww]), e_shifted, shift.kernel_width, edges)
         return mu.astype(jnp.float64), w2.astype(jnp.float64)
 
     # "soft": tent-kernel weight split between bin_lo and bin_lo + 1.
@@ -295,10 +311,22 @@ def build_forward_model(samples: Sequence[SampleModel], parameter_set: Parameter
                 context=f"sample {sample_name!r} energy-shift parameters",
             )
 
+        density_idx = None
+        if sample.density_param is not None:
+            if not hasattr(sample.osc, "density_gcc"):
+                raise ValueError(
+                    f"sample {sample_name!r}: density_param needs an oscillation adapter with a "
+                    f"density_gcc field (e.g. ConstantMatterOsc), got {type(sample.osc).__name__}"
+                )
+            (density_idx,) = _resolve_names(
+                (sample.density_param,), name_to_idx,
+                context=f"sample {sample_name!r} matter-density parameter",
+            )
+
         n_bins = sample.events.n_bins
         sample_meta.append(_SampleIndex(
             osc_idx=osc_idx, spline_idx=spline_idx, norm_idx=norm_idx, shift_idx=shift_idx,
-            n_bins=n_bins, bin_offset=offset,
+            n_bins=n_bins, bin_offset=offset, density_idx=density_idx,
         ))
         offset += n_bins
 

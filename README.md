@@ -65,28 +65,34 @@ Laplace-proposal RWM (`algorithm="rwm"`), both built in. (The toy
 NUTS-vs-RWM ranking in `benchmarks/NUTS_TUNING.md` is withdrawn: its RWM ran
 at acceptance 0.69–0.75 with 15–250-sample chains; see the note at its top.)
 
-At 400,000 events ([`examples/LARGE_FIT_REPORT.md`](examples/LARGE_FIT_REPORT.md): 4 samples,
-17 free parameters) the MAP fit and the Laplace covariance recover every parameter within 1σ
-of the Asimov truth. NUTS with step-size-only warmup hits a stiff-direction pathology there
-(runaway tree depths, 45% divergences), which the `max_num_doublings` cap and a lower
-`target_acceptance_rate` tame (3% divergences, bounded cost). That report's NUTS-vs-RWM
-ESS/s comparison is withdrawn: neither sampler had converged in it (NUTS ran with 3 warmup
-steps and reached a minimum ESS of 22, RWM a minimum ESS of 8). Its long random-walk run
-(4 × 80,000 draws, `examples/figures/large/corner_osc_params_rwm10x.png`) mixed slowly along
-θ₂₃–Δm²₃₁ because it predates the 9 October 2026 fix of the random-walk proposal scaling.
-With the current code (16 chains on one V100, about 15 minutes per sampler) every sampler
-finds about 35% of the posterior in the lower octant, with no second maximum:
+### Where the gradient pays: the DUNE GLoBES example
 
-| sampler | P(lower octant) | octant-indicator ESS/s |
-|---|---|---|
-| random walk | 0.350 ± 0.003 | 56 |
-| random walk + `octant_mirror_hop` | 0.3515 ± 0.0010 | 312 |
-| NUTS, per-chain step sizes | 0.371 ± 0.017 | 0.32 |
-| NUTS + `octant_mirror_hop` + shared step size | 0.342 ± 0.007 | 3.5 |
+[`examples/dune_globes/`](examples/dune_globes/) fits DUNE's public TDR GLoBES configuration (4 samples,
+624 kt·MW·yr) with 9 to 215 nuisance parameters, from public inputs only. Its plan and pass rules
+were written before any result ([`PLAN.md`](examples/dune_globes/PLAN.md)); the results are in
+[`REPORT.md`](examples/dune_globes/REPORT.md). `python examples/dune_globes/fit.py --laptop` runs the
+25-parameter version on a CPU with the live monitor (about 10 minutes on 8 cores); `--gpu` runs
+the 105-parameter version.
 
-On this 17-parameter posterior the random walk with the hop is about 90 times faster than
-the best NUTS setup. The NUTS rows were measured with v0.3.0, whose step-size warmup was fixed in
-v0.3.1 (see [Samplers](#samplers)); they were not rerun. Both sampler families share one driver and one tuned proposal source,
+- **It is right.** Rates and χ² match GLoBES 3 to below 10⁻⁶, and the CP-violation and
+  mass-ordering sensitivities to 10⁻⁵. Simulation-based calibration over 295 replicates passes
+  with the fitting recipe of `fit.py`.
+- **Profiled fits.** Given the exact gradient, MINUIT's profiled fits are 3–13× faster than with
+  its numerical derivatives on a CPU, and up to 11× faster on a GPU. On a CPU they are also up to
+  7× faster than batched finite differences; on a GPU, batched finite differences are as fast at
+  these sizes.
+  For MINUIT's error matrix, the exact Hessian is 13–29× faster than numerical second derivatives.
+- **Sampling.** Without energy-scale systematics, NUTS and the random walk (both with the octant
+  hop) are comparable from 25 to 201 nuisance parameters, and the random walk is faster at 9.
+  With 14 energy-scale and resolution parameters, which move events across bins, NUTS is 30×
+  faster at 215 parameters (95 % interval 10–91; 9× with warmup included). That needs events
+  re-binned with a smooth Gaussian kernel, which shifts the oscillation results by 0.3–0.4σ
+  against hard binning; with a piecewise-linear kernel NUTS could not sample at all.
+
+A gain is credited to the gradient only against a gradient-free alternative on the same code and
+hardware. The 400,000-event example ([`examples/LARGE_FIT_REPORT.md`](examples/LARGE_FIT_REPORT.md))
+remains a check of the MAP fit and the Laplace covariance at scale; its sampler comparison is
+superseded by the DUNE GLoBES example. Both sampler families share one driver and one tuned proposal source,
 so switching between them is a one-argument change.
 
 ---
