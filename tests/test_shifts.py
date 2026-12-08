@@ -34,6 +34,7 @@ from bananafit.shifts import (
     EnergyScaleModel,
     EnergyShift,
     cvn_efficiency_weight,
+    gauss_bin_sums,
     hard_bin_index,
     soft_bin_weights,
 )
@@ -315,7 +316,7 @@ def test_hard_binning_is_piecewise_constant_soft_is_smooth():
 # --- end-to-end micro: EnergyShift wired through SampleModel/BinnedPosterior -
 
 
-def _build_shift_sample(seed=0, mode="soft"):
+def _build_shift_sample(seed=0, mode="soft", width_frac=0.03):
     rng = np.random.default_rng(seed)
     n = 400
     comp = _make_components(n, seed=seed)
@@ -357,8 +358,9 @@ def _build_shift_sample(seed=0, mode="soft"):
         e_em_reco=comp.e_em_reco[perm], e_em_true=comp.e_em_true[perm],
         is_ccnumu=comp.is_ccnumu[perm], is_ccnue=comp.is_ccnue[perm],
     )
+    width = width_frac * jnp.maximum(comp_sorted.e_total_reco, 0.1) if mode == "gauss" else None
     energy_shift = EnergyShift(
-        components=comp_sorted, model=EnergyScaleModel(),
+        components=comp_sorted, model=EnergyScaleModel(), kernel_width=width,
         bin_edges=bin_edges, mode=mode,
     )
     osc = ConstantMatterOsc(baseline_km=BASELINE_KM, density_gcc=DENSITY_GCC, ye=YE)
@@ -442,6 +444,65 @@ def test_hard_vs_soft_mu_close_at_nominal():
     total = float(jnp.sum(mu_hard))
     l1 = float(jnp.sum(jnp.abs(mu_soft - mu_hard)))
     assert l1 / total < 0.15, f"soft/hard disagree by {l1 / total:.3%} of total at nominal"
+
+
+def test_gauss_bin_sums_tends_to_hard_binning():
+    rng = np.random.default_rng(5)
+    edges = jnp.asarray([0.5, 1.0, 1.5, 2.5, 4.0, 6.0])
+    e = jnp.asarray(rng.uniform(0.0, 7.0, 300))
+    w = jnp.asarray(rng.uniform(0.5, 2.0, 300))
+    got = gauss_bin_sums(w[None, :], e, jnp.full(300, 1e-7), edges)[0]
+    idx = np.asarray(hard_bin_index(e, edges))
+    want = np.bincount(idx, weights=np.asarray(w), minlength=len(edges))[: len(edges) - 1]
+    np.testing.assert_allclose(np.asarray(got), want, rtol=1e-10, atol=1e-10)
+
+
+def test_gauss_bin_sums_conserves_weight_away_from_window_edges():
+    edges = jnp.linspace(0.0, 10.0, 41)
+    e = jnp.asarray([2.0, 3.3, 5.01, 7.7])
+    w = jnp.asarray([1.0, 2.0, 0.5, 1.5])
+    got = gauss_bin_sums(w[None, :], e, jnp.full(4, 0.3), edges)[0]
+    np.testing.assert_allclose(float(jnp.sum(got)), float(jnp.sum(w)), rtol=1e-10)
+    # at the window edge, half of an event sitting on it leaves the analysis
+    on_edge = gauss_bin_sums(jnp.ones((1, 1)), jnp.asarray([10.0]), jnp.asarray([0.3]), edges)[0]
+    np.testing.assert_allclose(float(jnp.sum(on_edge)), 0.5, rtol=1e-10)
+
+
+def test_energy_shift_gauss_needs_width():
+    comp = _make_components(10, seed=0)
+    with pytest.raises(ValueError, match="kernel_width"):
+        EnergyShift(components=comp, model=EnergyScaleModel(), bin_edges=(0.0, 1.0, 2.0), mode="gauss")
+
+
+def test_gauss_kernel_prediction_is_smooth_in_the_shift():
+    # the binned prediction itself (not a likelihood, whose mc_floor adds its own kinks in near-empty
+    # bins) must have no jumps and no kinks along a shift parameter
+    sm = _build_shift_sample(mode="gauss")
+    ps = _shift_parameter_set()
+    model = build_forward_model((sm,), ps)
+    i = ps.names.index("HadEScaleFD")
+    c = jnp.asarray(np.random.default_rng(2).normal(size=sm.events.n_bins))
+    phys0 = ps.constrain(ps.init_z)
+
+    def f(x):
+        return jnp.dot(c, model.expected(phys0.at[i].set(x))[0])
+
+    xs = np.linspace(-0.3, 0.3, 3001)
+    vals, gi = jax.jit(jax.vmap(jax.value_and_grad(f)))(jnp.asarray(xs))
+    vals, gi = np.asarray(vals), np.asarray(gi)
+    resid = np.diff(vals) - 0.5 * (gi[1:] + gi[:-1]) * np.diff(xs)
+    assert np.max(np.abs(resid)) < 1e-6 * np.max(np.abs(vals))
+    fine = np.max(np.abs(np.diff(gi) / np.diff(xs)))
+    coarse = np.max(np.abs(np.diff(gi[::30]) / np.diff(xs[::30])))
+    assert fine < 1.2 * coarse
+
+
+def test_hard_vs_gauss_mu_close_at_nominal():
+    ps = _shift_parameter_set()
+    physical = ps.constrain(ps.init_z)
+    mu_g, _ = build_forward_model((_build_shift_sample(mode="gauss"),), ps).expected(physical)
+    mu_h, _ = build_forward_model((_build_shift_sample(mode="hard"),), ps).expected(physical)
+    assert float(jnp.sum(jnp.abs(mu_g - mu_h))) / float(jnp.sum(mu_h)) < 0.15
 
 
 def test_fast_fixed_bin_path_unaffected_by_energy_shift_field_existing():

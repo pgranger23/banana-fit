@@ -140,6 +140,7 @@ from __future__ import annotations
 import dataclasses
 
 import jax
+import jax.scipy.special
 import jax.numpy as jnp
 
 __all__ = [
@@ -148,6 +149,7 @@ __all__ = [
     "EnergyShift",
     "FD_DETECTOR_PARAM_NAMES",
     "soft_bin_weights",
+    "gauss_bin_sums",
     "hard_bin_index",
     "cvn_efficiency_weight",
 ]
@@ -349,11 +351,24 @@ class EnergyShift:
     prediction is then piecewise-constant in the shift parameters, so its
     gradient is zero almost everywhere and exactly undefined at a bin
     boundary; unsuitable for gradient-based samplers, useful for a
-    MaCh3-comparison / random-walk-MCMC path).
+    MaCh3-comparison / random-walk-MCMC path) or ``"gauss"`` (Gaussian
+    kernel, :func:`gauss_bin_sums`: each event's weight is spread over the
+    bins as a Gaussian of width ``kernel_width`` centred on its shifted
+    energy, i.e. a kernel density estimate of the reconstructed-energy
+    distribution integrated over each bin; smooth to all orders, including
+    at the analysis-window edges, where weight leaves gradually instead of
+    all at once).
+
+    ``kernel_width``: ``(N,)`` f64 per-event Gaussian width (same energy
+    unit as ``bin_edges``), required by ``mode="gauss"`` and ignored
+    otherwise. Tie it to the detector's energy resolution, e.g. a fixed
+    fraction of the local resolution, so that the smoothing is a property
+    of the detector model rather than of the binning.
     """
 
     components: EnergyComponents
     model: EnergyScaleModel
+    kernel_width: jax.Array | None = None
     param_names: tuple[str, ...] = _static_field(default=FD_DETECTOR_PARAM_NAMES)
     bin_edges: tuple[float, ...] = _static_field(default=None)
     mode: str = _static_field(default="soft")
@@ -361,8 +376,10 @@ class EnergyShift:
     def __post_init__(self):
         if self.bin_edges is None:
             raise ValueError("EnergyShift.bin_edges is required")
-        if self.mode not in ("soft", "hard"):
-            raise ValueError(f"EnergyShift.mode must be 'soft' or 'hard', got {self.mode!r}")
+        if self.mode not in ("soft", "hard", "gauss"):
+            raise ValueError(f"EnergyShift.mode must be 'soft', 'hard' or 'gauss', got {self.mode!r}")
+        if self.mode == "gauss" and self.kernel_width is None:
+            raise ValueError("EnergyShift(mode='gauss') needs kernel_width")
         if len(self.param_names) != 19:
             raise ValueError(
                 f"EnergyShift.param_names must have 19 entries (the "
@@ -459,6 +476,32 @@ def soft_bin_weights(e_shifted: jax.Array, bin_edges: jax.Array):
     bin_lo = jnp.where(in_range, k, n_bins).astype(jnp.int32)
     frac_lo = jnp.where(in_range, frac_clipped, 1.0)
     return bin_lo, frac_lo
+
+
+def gauss_bin_sums(values: jax.Array, e_shifted: jax.Array, width: jax.Array, bin_edges) -> jax.Array:
+    """Bin sums under a Gaussian kernel: ``out[m, k] = sum_i values[m, i] *
+    (Phi((edges[k+1] - e_i) / width_i) - Phi((edges[k] - e_i) / width_i))``.
+
+    Each event's weight is spread over the bins as a Gaussian of width
+    ``width_i`` centred on its shifted energy ``e_i``; the part falling below
+    ``edges[0]`` or above ``edges[-1]`` leaves the analysis (the overflow).
+    The result is smooth in ``e_shifted`` to all orders. As ``width -> 0`` it
+    tends to hard binning (:func:`hard_bin_index`).
+
+    Parameters
+    ----------
+    values : (M, N) f64 -- e.g. ``jnp.stack([w, w * w])``.
+    e_shifted, width : (N,) f64; ``width > 0``.
+    bin_edges : (n_bins + 1,), strictly increasing.
+
+    Returns
+    -------
+    (M, n_bins) f64.
+    """
+    edges = jnp.asarray(bin_edges, dtype=jnp.float64)
+    u = (edges[None, :] - e_shifted[:, None]) / width[:, None]        # (N, n_bins + 1)
+    cdf = jax.scipy.special.ndtr(u)
+    return jnp.diff(values @ cdf, axis=-1)
 
 
 # ---------------------------------------------------------------------------

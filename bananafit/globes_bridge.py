@@ -141,7 +141,10 @@ def samples_from_globes(exp, *, rebin_edges=None, min_weight: float = 0.0):
         One ``SampleModel`` per rule, in ``exp.rules`` iteration order, plus
         a metadata dict (rule names -> edges/channel decomposition/event
         counts, and the matter-profile parameters used) for debugging and
-        plotting.
+        plotting. ``meta["rules"][rule]["event_channel"]`` gives, for each
+        event of that rule's built sample (in its stored order), the index of
+        its channel in ``meta["rules"][rule]["channels"]``: use it to attach
+        per-channel systematics such as GLoBES' normalization errors.
     """
     if len(exp.lengths) != 1:
         raise NotImplementedError(
@@ -178,9 +181,10 @@ def samples_from_globes(exp, *, rebin_edges=None, min_weight: float = 0.0):
         parts += [(coef, cn, False) for coef, cn in rule.background]
 
         te_parts, rb_parts, ff_parts, ft_parts, anti_parts, w_parts = [], [], [], [], [], []
+        ch_parts = []   # index into this rule's channel list, per event
         chan_meta = []
 
-        for coef, cn, is_signal in parts:
+        for k_chan, (coef, cn, is_signal) in enumerate(parts):
             ch = exp.channels[cn]
             K = np.asarray(exp.kernels[cn], dtype=np.float64) * coef
             const = np.asarray(exp.const[cn], dtype=np.float64) * coef
@@ -200,6 +204,7 @@ def samples_from_globes(exp, *, rebin_edges=None, min_weight: float = 0.0):
                 ft_parts.append(np.full(n_kernel, flav_to, dtype=np.int32))
                 anti_parts.append(np.full(n_kernel, bool(ch.anti), dtype=bool))
                 w_parts.append(K[i_idx, j_idx])
+                ch_parts.append(np.full(n_kernel, k_chan, dtype=np.int32))
 
             const_mask = const > min_weight
             n_const = int(np.count_nonzero(const_mask))
@@ -219,6 +224,7 @@ def samples_from_globes(exp, *, rebin_edges=None, min_weight: float = 0.0):
                 ft_parts.append(np.full(n_const, -1, dtype=np.int32))
                 anti_parts.append(np.full(n_const, bool(ch.anti), dtype=bool))
                 w_parts.append(const[const_mask])
+                ch_parts.append(np.full(n_const, k_chan, dtype=np.int32))
 
             chan_meta.append(dict(
                 channel=cn, coef=coef, is_signal=is_signal,
@@ -234,6 +240,7 @@ def samples_from_globes(exp, *, rebin_edges=None, min_weight: float = 0.0):
             flavor_to = np.concatenate(ft_parts)
             anti = np.concatenate(anti_parts)
             nominal_weight = np.concatenate(w_parts)
+            event_channel = np.concatenate(ch_parts)
         else:
             true_energy = np.zeros(0, dtype=np.float64)
             reco_bin = np.zeros(0, dtype=np.int32)
@@ -241,6 +248,7 @@ def samples_from_globes(exp, *, rebin_edges=None, min_weight: float = 0.0):
             flavor_to = np.zeros(0, dtype=np.int32)
             anti = np.zeros(0, dtype=bool)
             nominal_weight = np.zeros(0, dtype=np.float64)
+            event_channel = np.zeros(0, dtype=np.int32)
 
         edges_used = fine_edges
         n_bins = nreco
@@ -250,7 +258,7 @@ def samples_from_globes(exp, *, rebin_edges=None, min_weight: float = 0.0):
             reco_bin = bin_map[reco_bin]
             edges_used = coarse_edges
 
-        sample, _perm = make_sample_prebinned(
+        sample, perm = make_sample_prebinned(
             rule_name,
             true_energy=true_energy,
             reco_bin=reco_bin,
@@ -269,6 +277,7 @@ def samples_from_globes(exp, *, rebin_edges=None, min_weight: float = 0.0):
             n_bins=n_bins,
             n_events=int(true_energy.shape[0]),
             channels=chan_meta,
+            event_channel=event_channel[perm],   # per event of the built sample: index into channels
         )
 
     return samples, meta
